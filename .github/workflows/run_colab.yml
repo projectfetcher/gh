@@ -1,10 +1,6 @@
-name: Run Kenya MimusJobs
+name: Run Ghana MimusJobs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/run_colab.yml
   schedule:
     - cron: "39 3,9,15,21 * * *"
   workflow_dispatch:
