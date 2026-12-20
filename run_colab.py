@@ -362,7 +362,13 @@ def print_tracker_summary():
 # ════════════════════════════════════════════════════════════════════════════
 # STEP 8 — Mistral API
 # ════════════════════════════════════════════════════════════════════════════
+_ai_budget = 40
+
 def mistral_generate(prompt: str, max_tokens: int = 400, temperature: float = 0.7) -> str:
+    global _ai_budget
+    if not MISTRAL_API_KEY or not _ai_budget:
+        return ""
+    _ai_budget -= 1
     try:
         response = requests.post(
             MISTRAL_URL,
@@ -381,6 +387,7 @@ def mistral_generate(prompt: str, max_tokens: int = 400, temperature: float = 0.
         response.raise_for_status()
         return response.json()["choices"][0]["message"]["content"].strip()
     except Exception as e:
+        _ai_budget = 0
         logger.error(f"Mistral API error: {e}")
         return ""
 
@@ -836,6 +843,9 @@ def save_job(row: pd.Series, title: str, description: str) -> tuple:
                               timeout=20, verify=False)
             r.raise_for_status()
             post = r.json()
+            if not post.get("id") or post.get("status") != "publish":
+                logger.error("WordPress did not confirm publication")
+                return None, None
             logger.info(f"✅ Job posted: '{title}' → WP ID {post.get('id')}")
             return post.get("id"), post.get("link")
         except Exception as e:
@@ -978,7 +988,47 @@ def fetch_board_page(url):
     return BeautifulSoup(response.text, "html.parser")
 
 
+def vacancy_date(value):
+    """Parse ISO, Ghana day-first dates and named months without guessing a year."""
+    value = str(value or "").strip()
+    if not re.search(r"\b\d{4}\b", value):
+        return None
+    value = re.sub(r"(?<=\d)(st|nd|rd|th)\b", "", value, flags=re.I)
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+    except ValueError:
+        pass
+    value = " ".join(value.replace(",", " ").split())
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d %B %Y", "%B %d %Y",
+                "%d %b %Y", "%b %d %Y", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(value, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def current_vacancies(df, today):
+    """Keep original row indices for tracking and prioritize fresh sources."""
+    accepted = {}
+    for i, row in df.iterrows():
+        posted = vacancy_date(row["Date Posted"])
+        raw = str(row["Deadline"]).strip() or str(row["Estimated Deadline"]).strip()
+        end = vacancy_date(raw)
+        if raw and (not end or end < today):
+            continue
+        if posted and posted > today:
+            continue
+        if not end and (not posted or (today - posted).days > 30):
+            continue
+        df.at[i, "Deadline"] = end.isoformat() if end else ""
+        accepted[i] = posted or datetime.min.date()
+    print(f"Freshness check: {len(accepted)} eligible, {len(df)-len(accepted)} expired or unverified")
+    return df.loc[sorted(accepted, key=accepted.get, reverse=True)]
+
+
 def process_sheet():
+    started = time.monotonic()
     inputs = []
     if SHEET_ID:
         try:
@@ -990,7 +1040,9 @@ def process_sheet():
 
     processed_ids, processed_urls = load_processed_ids()
     board_rows = []
-    for url in collect_board_urls(max_pages=1):
+    for url in collect_board_urls(max_pages=3):
+        if len(board_rows) >= 50 or time.monotonic() - started > 900:
+            break
         if url in processed_urls:
             continue
         try:
@@ -1003,6 +1055,7 @@ def process_sheet():
 
     inputs.append(pd.DataFrame(board_rows, columns=APPSCRIPT_COLUMNS))
     df = pd.concat(inputs, ignore_index=True).reindex(columns=APPSCRIPT_COLUMNS).fillna("")
+    df = current_vacancies(df, datetime.utcnow().date())
     df.to_csv("jobs.csv", index=False, encoding="utf-8")
     if df.empty:
         logger.info("No new vacancies were available from either source.")
@@ -1013,6 +1066,9 @@ def process_sheet():
     total = len(df)
     posted_count = skipped_count = failed_count = 0
     for idx, row in df.iterrows():
+        if posted_count + failed_count >= 40 or time.monotonic() - started >= 7200:
+            print("Batch limit reached; remaining listings will be checked next run.")
+            break
         sheet_row   = idx + 2
         title       = sanitize_text(str(row.get("Job Title", "")))
         desc        = sanitize_text(str(row.get("Job Description", "")))
@@ -1055,9 +1111,8 @@ def process_sheet():
             print(f"\n 🏢 Processing company: {company}")
             save_company(company_data)
             processed_companies.add(company)
-        print(f"\n ✍️  Paraphrasing with Mistral…")
-        new_title = paraphrase_title(title) if MISTRAL_API_KEY else title
-        new_desc  = paraphrase_description(desc) if MISTRAL_API_KEY else desc
+        new_title = paraphrase_title(title) if MISTRAL_API_KEY and _ai_budget else title
+        new_desc = paraphrase_description(desc) if MISTRAL_API_KEY and _ai_budget else desc
         _upsert_row(job_id, {"Status": "paraphrased"})
         from html import escape
 
